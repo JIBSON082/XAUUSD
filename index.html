@@ -60,8 +60,8 @@ textarea{min-height:190px;resize:vertical;line-height:1.45}
     <h2>Add signals</h2>
     <div class="lv" id="status" aria-live="polite" style="color:var(--gold)"></div>
     <div class="err" id="err" role="alert"></div>
-    <p class="lv">Paste one signal or a whole chat. Only trade setups are picked up and other messages are ignored.</p>
-    <textarea id="msg" placeholder="Paste the full signal message here"></textarea>
+    <p class="lv">Paste one signal, or your whole exported Telegram chat to backtest every trade at once. Only trade setups are picked up and other messages are ignored.</p>
+    <textarea id="msg" placeholder="Paste a signal, or the whole exported chat"></textarea>
     <div class="grid" style="margin-top:12px">
       <label>Signal date<input id="date" type="date"></label>
       <label>Message time zone (UTC offset, hours)<input id="tz" type="number" step="0.5"></label>
@@ -71,8 +71,9 @@ textarea{min-height:190px;resize:vertical;line-height:1.45}
           <option value="market">Enter at signal time</option>
         </select>
       </label>
+      <label>Entry valid for (hours, 0 = no limit)<input id="valid" type="number" min="0" step="1" value="6"></label>
     </div>
-    <p class="lv">Messages only carry a time, so pick the date they were sent. Every setup you paste at once gets that date.</p>
+    <p class="lv">A single message only carries a time, so pick the date it was sent. A full exported chat has its own dates and times, so the date box is ignored. Set the time zone to the one your Telegram shows.</p>
     <div class="row">
       <button id="check" type="button">Read &amp; check</button>
     </div>
@@ -97,7 +98,7 @@ textarea{min-height:190px;resize:vertical;line-height:1.45}
   </section>
 
   <section class="box" id="sumbox" style="display:none">
-    <h2>Day summary</h2>
+    <h2>Summary</h2>
     <div class="grid">
       <label>Day<select id="day"></select></label>
       <label>Pip size ($)<input id="pip" type="number" step="0.01" value="0.1"></label>
@@ -109,6 +110,7 @@ textarea{min-height:190px;resize:vertical;line-height:1.45}
       </label>
     </div>
     <div id="sum" style="margin-top:14px"></div>
+    <div class="row"><button class="ghost" id="clearall" type="button">Clear all trades</button></div>
   </section>
 
   <section id="list"></section>
@@ -161,7 +163,11 @@ function pickInterval(spanMs){
   if (d <= 90) return ["30min", 1800e3];
   return ["1h", 3600e3];
 }
-const fmt = ms => new Date(ms).toISOString().slice(0,16).replace("T"," ") + " UTC";
+const fmt = ms => {
+  const z = parseFloat($("tz").value) || 0;
+  return new Date(ms + z * 3600e3).toISOString().slice(0, 16).replace("T", " ") + " (UTC" + (z >= 0 ? "+" : "") + z + ")";
+};
+const when = (ms, ref) => { const a = fmt(ms), b = fmt(ref); return a.slice(0, 10) === b.slice(0, 10) ? a.slice(11) : a; };
 const td = ms => new Date(ms).toISOString().slice(0,19).replace("T"," ");
 
 async function getCandles(from){
@@ -174,9 +180,40 @@ async function getCandles(from){
   if (d.status === "error") throw new Error(d.message);
   const candles = (d.values || []).map(v => ({
     t: Date.parse(v.datetime.replace(" ", "T") + "Z"),
-    h: +v.high, l: +v.low
+    o: +v.open, h: +v.high, l: +v.low
   }));
   return { candles, iv, ivMs, capped: candles.length >= 5000 };
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* Downloads 1-minute candles in pages of 5000 so a whole month can be tested with a handful of requests. */
+async function getCandlesPaged(from, to){
+  const all = []; let start = Math.floor(from / 60e3) * 60e3, calls = 0;
+  while (start < to){
+    if (calls && calls % 7 === 0){
+      for (let i = 62; i > 0; i--){ $("status").textContent = `Waiting ${i}s for the free price-data limit…`; await sleep(1000); }
+    }
+    $("status").textContent = `Downloading price data… part ${calls + 1}`;
+    const url = `${API}/time_series?symbol=XAU/USD&interval=1min&start_date=${encodeURIComponent(td(start))}` +
+                `&end_date=${encodeURIComponent(td(to))}&timezone=UTC&order=ASC&outputsize=5000&apikey=${encodeURIComponent(apiKey)}`;
+    const d = await (await fetch(url)).json();
+    calls++;
+    if (d.status === "error"){ if (all.length && /no data/i.test(d.message || "")) break; throw new Error(d.message); }
+    const vals = (d.values || []).map(v => ({ t: Date.parse(v.datetime.replace(" ", "T") + "Z"), o: +v.open, h: +v.high, l: +v.low }));
+    if (!vals.length) break;
+    all.push(...vals);
+    if (vals.length < 5000) break;
+    start = vals[vals.length - 1].t + 60e3;
+  }
+  $("status").textContent = "";
+  return all;
+}
+
+async function fetchCandles(from){
+  const now = Date.now();
+  if (now - from > 60 * 864e5) return getCandles(from);       // older than 60 days: coarse candles
+  return { candles: await getCandlesPaged(from, now), iv: "1min", ivMs: 60e3, capped: false };
 }
 
 /* ---------- the check ---------- */
@@ -184,11 +221,18 @@ function evaluate(s, candles){
   const lo = s.lo ?? s.entry, hi = s.hi ?? s.entry;
   const dir = s.side ? (s.side === "Buy" ? 1 : -1) : (s.tp1 > lo ? 1 : -1);
   const tps = [s.tp1, s.tp2, s.tp3];
-  const out = { entered: s.mode === "market", entryT: s.mode === "market" ? s.time : null, hit: 0, events: [], sl: null, ambiguous: false };
+  const out = { entered: s.mode === "market", entryT: s.mode === "market" ? s.time : null, hit: 0, events: [], sl: null, ambiguous: false, bestT: null, entryPrice: null };
   for (const c of candles){
     if (!out.entered){
-      if (c.l <= hi && c.h >= lo){ out.entered = true; out.entryT = c.t; } else continue;
+      if (s.validH && c.t > s.time + s.validH * 3600e3) break;   // signal expired before price reached the zone
+      if (c.l <= hi && c.h >= lo){
+        out.entered = true; out.entryT = c.t;
+        // live price when the zone is first reached: the candle's open if it is already inside the zone,
+        // otherwise the zone edge price crossed on the way in
+        out.entryPrice = c.o >= lo && c.o <= hi ? c.o : (c.o > hi ? hi : lo);
+      } else continue;
     }
+    if (out.entryPrice === null) out.entryPrice = c.o ?? (lo + hi) / 2;   // enter at signal time: live price then
     const adverse = dir > 0 ? c.l : c.h, favour = dir > 0 ? c.h : c.l;
     const slHit = dir > 0 ? adverse <= s.sl : adverse >= s.sl;
     const reached = tps.filter(tp => dir > 0 ? favour >= tp : favour <= tp).length;
@@ -211,7 +255,7 @@ function describe(o){
 }
 
 async function run(s, pre){
-  const r = pre || await getCandles(s.time);
+  const r = pre || await fetchCandles(s.time);
   const from = Math.floor(s.time / r.ivMs) * r.ivMs;
   const candles = r.candles.filter(c => c.t >= from);
   if (!candles.length) throw new Error("No price data returned for that time (market may have been closed).");
@@ -251,7 +295,7 @@ function parseMessage(t){
 function splitSetups(text){
   const L = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const entries = [];
-  L.forEach((l, i) => { if (/entry/i.test(l) && /\d/.test(l)) entries.push(i); });
+  L.forEach((l, i) => { if (/entry/i.test(l) && /\d/.test(l) && !/tracking/i.test(l)) entries.push(i); });
   const starts = entries.map((i, k) => {
     const floor = k ? entries[k-1] + 1 : 0, low = Math.max(floor, i - 6);
     let st = i;
@@ -279,18 +323,19 @@ function build(p){
   const ok = buy ? p.sl < p.lo && p.hi < t1 && t1 < t2 && t2 < t3
                  : p.sl > p.hi && p.lo > t1 && t1 > t2 && t2 > t3;
   if (!ok) throw new Error("Levels don’t line up. A buy needs SL below entry and TPs rising; a sell is the reverse.");
-  return { lo:p.lo, hi:p.hi, sl:p.sl, tp1:t1, tp2:t2, tp3:t3, side: buy ? "Buy" : "Sell", mode: $("mode").value, time: p.time, id: Date.now() + (idc++) };
+  return { lo:p.lo, hi:p.hi, sl:p.sl, tp1:t1, tp2:t2, tp3:t3, side: buy ? "Buy" : "Sell", mode: $("mode").value, time: p.time, validH: parseFloat($("valid").value) || 0, tf: p.tf, id: Date.now() + (idc++) };
 }
 
 const keyOf = s => [s.time, s.lo ?? s.entry, s.hi ?? s.entry, s.sl, s.tp1, s.tp2, s.tp3].join("|");
 
-async function submit(list, bad = []){
+let wantDay = null;
+async function submit(list, bad = [], opt = {}){
   $("err").textContent = ""; $("status").textContent = "";
   if (!apiKey){ $("keybox").open = true; $("err").textContent = "Save your API key first."; return; }
   const btns = [$("check"), $("checkman")]; btns.forEach(b => b.disabled = true);
   try {
     const unread = bad.slice(); let dup = 0, failed = 0, msg = "";
-    const seen = new Set(signals.map(keyOf)), ok = [], made = [];
+    const seen = new Set(opt.replace ? [] : signals.map(keyOf)), ok = [], made = [];
     for (const p of list){
       let s;
       try { s = build(p); } catch(e){ msg = e.message; unread.push(p.raw || ""); continue; }
@@ -299,19 +344,26 @@ async function submit(list, bad = []){
       seen.add(k); ok.push(s);
     }
     if (ok.length){
-      const pre = await getCandles(Math.min(...ok.map(s => s.time)));
+      const pre = await fetchCandles(Math.min(...ok.map(s => s.time)));
       for (const s of ok){
         try { await run(s, pre); made.push(s); } catch(e){ msg = e.message; failed++; }
       }
     }
-    if (made.length){ signals.unshift(...made.reverse()); store.set("signals", signals); render(); }
-    if (list.some(p => p.raw !== undefined)) $("msg").value = unread.filter(Boolean).join("\n\n");
+    if (made.length){
+      if (opt.replace){ const mk = new Set(made.map(keyOf)); signals = signals.filter(x => !mk.has(keyOf(x))); }
+      signals.unshift(...made); signals.sort((a, b) => b.time - a.time);
+      store.set("signals", signals);
+      if (opt.showAll) wantDay = "ALL";
+      render();
+    }
+    if (!opt.keep && list.some(p => p.raw !== undefined)) $("msg").value = unread.filter(Boolean).join("\n\n");
     const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
     const parts = [];
     if (made.length) parts.push(`Added ${n(made.length, "setup")}`);
     if (dup) parts.push(`${dup} already added`);
     if (unread.length) parts.push(`${n(unread.length, "setup")} couldn’t be read cleanly${unread.some(Boolean) ? ", text is in the box so you can fix it" : ""}`);
     if (failed) parts.push(`${failed} couldn’t be checked`);
+    if (opt.note) parts.push(opt.note);
     $("status").textContent = parts.join(". ") + (parts.length ? "." : "");
     if (msg && !made.length && !dup) $("err").textContent = msg;
     if (made.length) $("sumbox").scrollIntoView({ behavior: "smooth" });
@@ -319,7 +371,41 @@ async function submit(list, bad = []){
   btns.forEach(b => b.disabled = false);
 }
 
+const MONTHS = { jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12 };
+const p2 = n => String(n).padStart(2, "0");
+
+/* Reads an exported Telegram chat: a date header, then an "HH:MM" line that starts each message. */
+function parseExport(text){
+  const msgs = []; let date = null, cur = null;
+  for (const line of text.split(/\r?\n/)){
+    const l = line.trim();
+    const dm = l.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})$/);
+    if (dm && MONTHS[dm[2].slice(0, 3).toLowerCase()]){
+      date = `${dm[3]}-${p2(MONTHS[dm[2].slice(0, 3).toLowerCase()])}-${p2(dm[1])}`; cur = null; continue;
+    }
+    const tm = l.match(/^(\d{1,2}):(\d{2})$/);
+    if (tm && date){ cur = { date, hh: +tm[1], mm: +tm[2], lines: [] }; msgs.push(cur); continue; }
+    if (cur) cur.lines.push(l);
+  }
+  return msgs;
+}
+
 function go(raw){
+  const msgs = parseExport(raw);
+  if (msgs.length){
+    const list = []; let other = 0;
+    msgs.forEach(m => {
+      const body = m.lines.join("\n");
+      if (!/entry\s*zone/i.test(body) || !/\bSL\b/i.test(body)){ other++; return; }
+      const p = parseMessage(body);
+      p.tf = (body.match(/timeframe:?\s*([A-Za-z]*\d+[A-Za-z]*)/i) || [])[1];
+      p.time = toMs(m.date, m.hh, m.mm);
+      list.push(p);
+    });
+    if (!list.length){ $("err").textContent = ""; $("status").textContent = "No trade setups found in that chat."; return; }
+    submit(list, [], { replace: true, keep: true, showAll: true, note: `Skipped ${other} other message${other === 1 ? "" : "s"}` });
+    return;
+  }
   if (!$("date").value){ $("err").textContent = "Pick the signal date."; return; }
   let chunks = splitSetups(raw);
   if (!chunks.length && /\bSL\b/i.test(raw)) chunks = [raw];
@@ -365,15 +451,16 @@ function render(){
   el.innerHTML = signals.map(s => {
     const o = s.out, r = describe(o);
     const ev = [];
-    if (o.entryT) ev.push(`<div class="ev"><b>Entered</b> ${fmt(o.entryT)}</div>`);
-    o.events.forEach(e => ev.push(`<div class="ev"><b>${e.label} hit</b> ${fmt(e.t)}</div>`));
-    if (o.sl) ev.push(`<div class="ev"><b>SL hit</b> ${fmt(o.sl)}</div>`);
+    if (o.entryT) ev.push(`<div class="ev" style="font-size:15px"><b>Entry: ${o.entryPrice != null ? o.entryPrice.toFixed(2) : "zone"}</b> · Time: ${when(o.entryT, s.time)}</div>`);
+    o.events.forEach(e => ev.push(`<div class="ev"><b>${e.label} hit</b> ${when(e.t, s.time)}</div>`));
+    if (o.sl) ev.push(`<div class="ev"><b>SL hit</b> ${when(o.sl, s.time)}</div>`);
     const notes = [];
     if (o.ambiguous) notes.push("SL and a take profit were both touched in the same candle, so this counts the stop loss first.");
-    if (s.iv !== "1min") notes.push(`Checked on ${s.iv} candles because the signal is older; results are less precise.`);
+    notes.push(`Times are the start of the ${s.iv} candle that touched the level. Exact seconds aren’t in this price data.`);
+    if (s.iv !== "1min") notes.push("The signal is older, so larger candles were used and times are less precise.");
     if (s.capped) notes.push("Data limit reached before today, so later price moves may be missing.");
     return `<article class="card ${r.cls}">
-      <div class="top"><span class="res">${r.text}</span><span class="lv">${s.side} · ${fmt(s.time)}</span></div>
+      <div class="top"><span class="res">${r.text}</span><span class="lv">${s.side}${s.tf ? " " + s.tf : ""} · ${fmt(s.time)}</span></div>
       <div class="lv">Entry ${s.lo ?? s.entry}${s.hi !== undefined && s.hi !== s.lo ? " – " + s.hi : ""} · SL ${s.sl} · TP ${s.tp1} / ${s.tp2} / ${s.tp3}</div>
       ${pipLine(s)}${ev.join("")}
       ${notes.map(n => `<div class="note">${n}</div>`).join("")}
@@ -388,7 +475,7 @@ const dayOf = s => new Date(s.time + (parseFloat($("tz").value) || 0) * 3600e3).
 function tradePips(s){
   const o = s.out;
   if (!o.entered || !(o.sl || o.hit === 3)) return null;      // only finished trades count
-  const lo = s.lo ?? s.entry, hi = s.hi ?? s.entry, e = (lo + hi) / 2;
+  const lo = s.lo ?? s.entry, hi = s.hi ?? s.entry, e = o.entryPrice ?? (lo + hi) / 2;
   const dir = s.side ? (s.side === "Buy" ? 1 : -1) : (s.tp1 > e ? 1 : -1);
   const ps = parseFloat($("pip").value) || 0.1;
   const d = x => dir * (x - e) / ps;
@@ -411,25 +498,38 @@ function renderSummary(){
   const box = $("sumbox");
   if (!signals.length){ box.style.display = "none"; return; }
   box.style.display = "";
-  const cur = $("day").value;
+  const cur = wantDay || $("day").value; wantDay = null;
   const days = [...new Set(signals.map(dayOf))].sort().reverse();
-  $("day").innerHTML = days.map(d => `<option value="${d}">${d}</option>`).join("");
-  $("day").value = days.includes(cur) ? cur : days[0];
-  const list = signals.filter(x => dayOf(x) === $("day").value);
+  const opts = ["ALL", ...days];
+  $("day").innerHTML = opts.map(d => `<option value="${d}">${d === "ALL" ? "All days" : d}</option>`).join("");
+  $("day").value = opts.includes(cur) ? cur : days[0];
+  const all = $("day").value === "ALL";
+  const list = all ? signals.slice() : signals.filter(x => dayOf(x) === $("day").value);
   let total = 0, wins = 0, losses = 0, open = 0, skipped = 0;
   list.forEach(x => {
     const p = tradePips(x);
     if (p === null){ x.out.entered ? open++ : skipped++; return; }
     total += p; p >= 0 ? wins++ : losses++;
   });
+  let breakdown = "";
+  if (all){
+    const by = {};
+    list.forEach(x => { const q = tradePips(x); if (q === null) return; const d = dayOf(x); by[d] = by[d] || { n: 0, pips: 0 }; by[d].n++; by[d].pips += q; });
+    breakdown = `<div style="margin-top:12px">` + Object.keys(by).sort().reverse().map(d =>
+      `<div class="ev">${d} · ${by[d].n} closed · <b style="color:var(--${by[d].pips >= 0 ? "up" : "down"})">${signed(by[d].pips)} pips</b></div>`).join("") + `</div>`;
+  }
+  const rate = wins + losses ? ` · ${Math.round(100 * wins / (wins + losses))}% win rate` : "";
   const extra = [open ? `${open} still open` : "", skipped ? `${skipped} not triggered` : ""].filter(Boolean).join(", ");
   $("sum").innerHTML = `<div class="big ${total >= 0 ? "pos" : "neg"}">${signed(total)} pips</div>
-    <div class="lv">${wins + losses} closed · ${wins} win${wins === 1 ? "" : "s"} · ${losses} loss${losses === 1 ? "" : "es"}${extra ? " · " + extra : ""}</div>
-    <div class="lv">Open trades and untriggered entries are left out. Entry price is the middle of the entry zone.</div>`;
+    <div class="lv">${wins + losses} closed · ${wins} win${wins === 1 ? "" : "s"} · ${losses} loss${losses === 1 ? "" : "es"}${rate}${extra ? " · " + extra : ""}</div>
+    <div class="lv">Open trades and untriggered entries are left out. Pips are measured from the entry price shown on each trade.</div>${breakdown}`;
 }
 
 $("pip").value = store.get("pip", 0.1);
 $("pmode").value = store.get("pmode", "thirds");
+$("clearall").onclick = () => {
+  if (confirm("Delete all saved trades?")){ signals = []; store.set("signals", signals); render(); }
+};
 ["day", "pip", "pmode", "tz"].forEach(id => $(id).addEventListener("change", () => {
   store.set("pip", parseFloat($("pip").value) || 0.1); store.set("pmode", $("pmode").value); render();
 }));
